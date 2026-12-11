@@ -1,5 +1,6 @@
 import { type Bytes, text, view } from "../shared/binary.ts";
 import type { CodeRange, MappedSection } from "./image.ts";
+import { arm64DirectBranchTarget } from "./references.ts";
 
 type LoadSegment = {
     offset: number;
@@ -149,6 +150,28 @@ export function readElf(bytes: Bytes) {
 
 const arm64Nop = 0xd503201f;
 
+function arm64CallTargetLookup(code: MappedSection) {
+    const instructions = view(code.bytes);
+    // One bit per instruction keeps the index small even for large Android libraries.
+    const targets = new Uint8Array(Math.ceil(instructions.byteLength / 32));
+    for (let offset = 0; offset <= instructions.byteLength - 4; offset += 4) {
+        const instruction = instructions.getUint32(offset, true);
+        if ((instruction & 0xfc000000) >>> 0 !== 0x94000000) {
+            continue;
+        }
+        const target = arm64DirectBranchTarget(instruction, offset);
+        if (target >= 0 && target < instructions.byteLength) {
+            const index = target / 4;
+            targets[index >>> 3] |= 1 << (index & 7);
+        }
+    }
+
+    return (address: number) => {
+        const index = (address - code.address) / 4;
+        return (targets[index >>> 3] & (1 << (index & 7))) !== 0;
+    };
+}
+
 function isArm64Terminator(instruction: number) {
     return (
         (instruction & 0xfffffc1f) >>> 0 === 0xd65f0000 || // ret
@@ -199,6 +222,7 @@ export function unwindFunctionLookup(elf: ReturnType<typeof readElf>, code: Mapp
     const entries = view(table.bytes);
     const codeEnd = code.address + code.bytes.length;
     const entrySize = 8;
+    let isCallTarget: ((address: number) => boolean) | undefined;
 
     // DWARF version 1 with a PC-relative frame pointer and data-relative signed table offsets.
     if (entries.byteLength < 12 || entries.getUint32(0) !== 0x011b033b) {
@@ -249,13 +273,16 @@ export function unwindFunctionLookup(elf: ReturnType<typeof readElf>, code: Mapp
         let start = startAt(index);
         let end = endAt(index, start);
         if (elf.machine === 0xb7 && reference.start >= end) {
-            // Some builds omit unwind records for whole stretches of code. Recover the
-            // containing ARM64 function from its prologue instead.
             const limit = index + 1 < count ? Math.min(startAt(index + 1), codeEnd) : codeEnd;
             const recovered = arm64FunctionStart(code, Math.max(end, code.address), reference.start);
             if (recovered !== undefined && reference.end <= limit) {
-                start = recovered;
-                end = limit;
+                // A shrink-wrapped prologue can follow an early return inside a function.
+                // Only trust it as an entry if a BL instruction calls it directly.
+                isCallTarget ??= arm64CallTargetLookup(code);
+                if (isCallTarget(recovered)) {
+                    start = recovered;
+                    end = limit;
+                }
             }
         }
         if (start < code.address || end > codeEnd || reference.end > end || start + patchSize > end) {
